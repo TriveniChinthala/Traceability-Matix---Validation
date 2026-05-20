@@ -1,0 +1,15 @@
+venv/
+node_modules/
+**/__pycache__/
+*.pyc
+dist/
+build/
+.env
+*.log
+
+backend/app/storage/uploads/*
+backend/app/storage/extracted/*
+backend/app/storage/matrices/*
+!backend/app/storage/uploads/.gitkeep
+!backend/app/storage/extracted/.gitkeep
+!backend/app/storage/matrices/.gitkeep
