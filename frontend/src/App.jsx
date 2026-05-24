@@ -16,16 +16,79 @@ import {
 } from "./services/api";
 
 const requiredDocs = ["URS", "FRS", "DS", "IQ", "OQ", "PQ"];
+const referenceDocs = ["SOP"];
+const conceptProfiles = {
+  fermenter: [
+    "fermenter",
+    "fermentation",
+    "bioreactor",
+    "vessel",
+    "agitation",
+    "agitator",
+    "sparger",
+    "aeration",
+    "broth",
+    "media",
+    "cip",
+    "sip",
+  ],
+  heart_rate_monitor: [
+    "heart",
+    "rate",
+    "heartrate",
+    "bpm",
+    "wearable",
+    "wellness",
+    "biometric",
+    "mobile",
+    "alert",
+    "sensor",
+  ],
+};
 
 const workflowSteps = [
   "Upload Documents",
   "Identify & Categorize Documents",
-  "Requirement Extraction",
   "Missing Document Detection",
+  "Requirement Extraction",
   "Semantic Mapping",
   "Gap Analysis",
   "Generate RTM",
 ];
+
+function normalizeConceptText(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ");
+}
+
+function inferDocumentConcept(document) {
+  const requirementText = (document.requirements || [])
+    .slice(0, 12)
+    .map((requirement) => requirement.text)
+    .join(" ");
+  const text = normalizeConceptText(`${document.filename} ${requirementText}`);
+  const scores = Object.fromEntries(
+    Object.entries(conceptProfiles).map(([concept, terms]) => [
+      concept,
+      terms.reduce((score, term) => {
+        const normalizedTerm = normalizeConceptText(term).trim();
+        return score + (normalizedTerm && text.includes(normalizedTerm) ? 1 : 0);
+      }, 0),
+    ]),
+  );
+  const [concept, score] = Object.entries(scores).sort(
+    ([, firstScore], [, secondScore]) => secondScore - firstScore,
+  )[0];
+
+  return score > 0 ? concept : "unknown";
+}
+
+function formatConceptName(concept) {
+  if (!concept || concept === "unknown") return "Unknown concept";
+  return concept
+    .split("_")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
 
 function App() {
   const [currentStep, setCurrentStep] = useState(0);
@@ -41,6 +104,9 @@ function App() {
     filename: document.filename,
     documentType: document.document_type || document.documentType || "",
     detectionBasis: document.detection_basis || document.detectionBasis || "",
+    category: document.category || "unknown",
+    categoryLabel: document.category_label || document.categoryLabel || "Unknown category",
+    isReference: document.is_reference ?? document.isReference ?? false,
     status: document.status || "uploaded successfully",
     requirementsFound: document.requirements_found ?? document.requirementsFound ?? null,
     requirements: document.requirements || [],
@@ -97,12 +163,87 @@ function App() {
 
   const uploadedCount = uploadedFiles.length;
   const needsReviewCount = uploadedFiles.filter((document) => !document.documentType).length;
-  const missingDocs = requiredDocs.filter((docType) => !uploadedDocs[docType]);
+  const validationPackages = useMemo(() => {
+    const groupedPackages = uploadedFiles
+      .filter((document) => requiredDocs.includes(document.documentType))
+      .reduce((packages, document) => {
+        const category = document.category || inferDocumentConcept(document);
+        const label =
+          document.categoryLabel ||
+          (category === "unknown" ? "Unknown category" : formatConceptName(category));
+
+        if (!packages[category]) {
+          packages[category] = {
+            category,
+            label,
+            documents: {},
+            duplicateDocs: {},
+            missingDocs: [],
+            hasDuplicateTypes: false,
+            isComplete: false,
+          };
+        }
+
+        if (!packages[category].documents[document.documentType]) {
+          packages[category].documents[document.documentType] = [];
+        }
+        packages[category].documents[document.documentType].push(document);
+        return packages;
+      }, {});
+
+    return Object.values(groupedPackages)
+      .map((validationPackage) => {
+        const missing = requiredDocs.filter(
+          (docType) => !validationPackage.documents[docType],
+        );
+        const duplicateDocs = Object.fromEntries(
+          Object.entries(validationPackage.documents).filter(
+            ([, documents]) => documents.length > 1,
+          ),
+        );
+        const hasDuplicateTypes = Object.keys(duplicateDocs).length > 0;
+        return {
+          ...validationPackage,
+          duplicateDocs,
+          hasDuplicateTypes,
+          missingDocs: missing,
+          isComplete: missing.length === 0 && !hasDuplicateTypes,
+        };
+      })
+      .sort((firstPackage, secondPackage) =>
+        firstPackage.label.localeCompare(secondPackage.label),
+      );
+  }, [uploadedFiles]);
+  const missingDocs = [
+    ...new Set(validationPackages.flatMap((validationPackage) => validationPackage.missingDocs)),
+  ];
+  const hasDuplicatePackageTypes = validationPackages.some(
+    (validationPackage) => validationPackage.hasDuplicateTypes,
+  );
+  const conceptReview = useMemo(() => {
+    const documentsWithType = uploadedFiles.filter((document) => document.documentType);
+    const groups = documentsWithType.reduce((groupedDocuments, document) => {
+      const concept = document.category || inferDocumentConcept(document);
+      if (!groupedDocuments[concept]) groupedDocuments[concept] = [];
+      groupedDocuments[concept].push(document);
+      return groupedDocuments;
+    }, {});
+    const knownConcepts = Object.keys(groups).filter((concept) => concept !== "unknown");
+
+    return {
+      groups,
+      knownConcepts,
+      isMixedConcept: false,
+      primaryConcept: knownConcepts[0] || "unknown",
+      message: "",
+    };
+  }, [uploadedFiles]);
   const isFirstStep = currentStep === 0;
   const isLastStep = currentStep === workflowSteps.length - 1;
-  const missingDocsStepIndex = 3;
+  const missingDocsStepIndex = 2;
   const isMissingDocsGateBlocked =
-    currentStep === missingDocsStepIndex && missingDocs.length > 0;
+    currentStep === missingDocsStepIndex &&
+    (missingDocs.length > 0 || hasDuplicatePackageTypes);
 
   const handleFileUpload = useCallback(async (files, forcedType = "") => {
     const fileList = Array.from(files || []);
@@ -140,6 +281,9 @@ function App() {
           filename: result.filename || file.name,
           document_type: result.document_type || "",
           detection_basis: result.detection_basis || "",
+          category: result.category || "unknown",
+          category_label: result.category_label || "Unknown category",
+          is_reference: result.is_reference || false,
           status: result.status || "uploaded",
           requirements_found: result.requirements_found ?? null,
           requirements: result.requirements || [],
@@ -254,15 +398,19 @@ function App() {
         return (
           <IdentifyCategorizeStep
             requiredDocs={requiredDocs}
+            referenceDocs={referenceDocs}
             uploadedDocs={uploadedDocs}
             uploadedFiles={uploadedFiles}
+            conceptReview={conceptReview}
+            validationPackages={validationPackages}
+            formatConceptName={formatConceptName}
             onRemoveDocument={handleRemoveDocument}
           />
         );
       case 2:
-        return <ExtractionStep uploadedFiles={uploadedFiles} />;
+        return <MissingDocsStep {...commonProps} validationPackages={validationPackages} />;
       case 3:
-        return <MissingDocsStep {...commonProps} />;
+        return <ExtractionStep uploadedFiles={uploadedFiles} />;
       case 4:
         return (
           <MappingStep
@@ -277,7 +425,7 @@ function App() {
       default:
         return null;
     }
-  }, [currentStep, uploadError, uploadErrorScope, uploadedDocs, uploadedFiles, uploadingFiles, isRestoringUploads, handleFileUpload, handleRemoveDocument, handleRemoveAllDocuments]);
+  }, [conceptReview, currentStep, uploadError, uploadErrorScope, uploadedDocs, uploadedFiles, uploadingFiles, isRestoringUploads, handleFileUpload, handleRemoveDocument, handleRemoveAllDocuments, validationPackages]);
 
   function goNext() {
     if (isNextBlocked) return;
@@ -296,7 +444,7 @@ function App() {
       return false;
     }
 
-    if (missingDocs.length > 0 && stepIndex > missingDocsStepIndex) {
+    if ((missingDocs.length > 0 || hasDuplicatePackageTypes) && stepIndex > missingDocsStepIndex) {
       return false;
     }
 
@@ -315,7 +463,8 @@ function App() {
 
   function getStepStatus(stepIndex) {
     const hasUploads = uploadedCount > 0;
-    const hasAllRequiredDocs = hasUploads && missingDocs.length === 0;
+    const hasAllRequiredDocs =
+      hasUploads && missingDocs.length === 0 && !hasDuplicatePackageTypes;
     const hasUnreviewedDocs = needsReviewCount > 0;
     const isPastOrCurrent = stepIndex <= currentStep;
 
@@ -336,7 +485,7 @@ function App() {
         return hasUploads ? "warning" : "pending";
       case 3:
         if (hasAllRequiredDocs) return "complete";
-        return hasUploads ? "warning" : "pending";
+        return "pending";
       default:
         if (stepIndex === 4 && isMappingReady) return "complete";
         return stepIndex < currentStep ? "complete" : "pending";
@@ -347,8 +496,13 @@ function App() {
     currentStep === 0 &&
     (isRestoringUploads || uploadingFiles.length > 0 || uploadedCount === 0);
   const isMappingStepBlocked = currentStep === 4 && !isMappingReady;
+  const isConceptStepBlocked = false;
   const isNextBlocked =
-    isLastStep || isMissingDocsGateBlocked || isUploadStepBlocked || isMappingStepBlocked;
+    isLastStep ||
+    isMissingDocsGateBlocked ||
+    isUploadStepBlocked ||
+    isConceptStepBlocked ||
+    isMappingStepBlocked;
   const nextButtonLabel = isLastStep
     ? ""
     : isUploadStepBlocked

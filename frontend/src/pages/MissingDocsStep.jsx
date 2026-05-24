@@ -44,8 +44,17 @@ function MissingDocsStep({
   uploadingFiles,
   uploadError,
   onUploadFiles,
+  validationPackages,
 }) {
   const missingDocs = requiredDocs.filter((docType) => !uploadedDocs[docType]);
+  const incompletePackages = (validationPackages || []).filter(
+    (validationPackage) =>
+      validationPackage.missingDocs.length > 0 || validationPackage.hasDuplicateTypes,
+  );
+  const displayedMissingDocs =
+    incompletePackages.length > 0
+      ? [...new Set(incompletePackages.flatMap((item) => item.missingDocs))]
+      : missingDocs;
 
   return (
     <section className="space-y-6">
@@ -65,27 +74,56 @@ function MissingDocsStep({
         </div>
       )}
 
-      {missingDocs.length === 0 ? (
+      {displayedMissingDocs.length === 0 && incompletePackages.length === 0 ? (
         <GapAlert
           severity="success"
           title="All required documents are available"
-          description="The validation package contains the expected URS, FRS, DS, IQ, OQ, and PQ artifacts."
+          description="Every detected validation package contains the expected URS, FRS, DS, IQ, OQ, and PQ artifacts."
         />
       ) : (
         <div className="space-y-4">
           <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm font-medium text-amber-800">
-            Next step is locked until all missing lifecycle documents are uploaded.
+            Next step is locked until each validation category has a complete lifecycle set.
           </div>
-          <div className="grid gap-4">
-          {missingDocs.map((docType) => (
-            <MissingDocumentRow
-              key={docType}
-              docType={docType}
-              uploadingFiles={uploadingFiles}
-              onUploadFiles={onUploadFiles}
-            />
-          ))}
-          </div>
+          {incompletePackages.length > 0 && (
+            <div className="grid gap-3 md:grid-cols-2">
+              {incompletePackages.map((validationPackage) => (
+                <div
+                  key={validationPackage.category}
+                  className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm"
+                >
+                  <h3 className="text-sm font-semibold text-slate-950">
+                    {validationPackage.label}
+                  </h3>
+                  <p className="mt-2 text-sm text-slate-600">
+                    Missing:{" "}
+                    {validationPackage.missingDocs.length
+                      ? validationPackage.missingDocs.join(", ")
+                      : "None"}
+                  </p>
+                  {validationPackage.hasDuplicateTypes && (
+                    <div className="mt-3 rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">
+                      Same category has more than one file for:{" "}
+                      {Object.keys(validationPackage.duplicateDocs).join(", ")}.
+                      Remove the extra document or separate it into the correct category.
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {displayedMissingDocs.length > 0 && (
+            <div className="grid gap-4">
+            {displayedMissingDocs.map((docType) => (
+              <MissingDocumentRow
+                key={docType}
+                docType={docType}
+                uploadingFiles={uploadingFiles}
+                onUploadFiles={onUploadFiles}
+              />
+            ))}
+            </div>
+          )}
         </div>
       )}
     </section>

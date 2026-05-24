@@ -3,9 +3,12 @@ import math
 import os
 import re
 
+_MODEL_CACHE = None
+
 
 class EmbeddingEngine:
     def __init__(self):
+        global _MODEL_CACHE
         self.model = None
 
         if os.getenv("USE_SENTENCE_TRANSFORMERS", "true").lower() in {
@@ -13,43 +16,32 @@ class EmbeddingEngine:
             "true",
             "yes",
         }:
+            if _MODEL_CACHE is not None:
+                self.model = _MODEL_CACHE
+                return
+
             try:
                 from sentence_transformers import SentenceTransformer
 
-                # BGE MODEL
-                self.model = SentenceTransformer(
-                    "BAAI/bge-small-en-v1.5"
-                )
-
-                print("✅ BGE embedding model loaded successfully")
-
-            except Exception as e:
-                print(f"❌ Failed to load BGE model: {e}")
-                self.model = None
+                _MODEL_CACHE = SentenceTransformer("BAAI/bge-small-en-v1.5")
+                self.model = _MODEL_CACHE
+                print("BGE embedding model loaded successfully")
+            except Exception as error:
+                print(f"Failed to load BGE model: {error}")
 
     def generate_embedding(self, chunk):
-        # Handle both dict and string
         if isinstance(chunk, dict):
             text = chunk.get("text", "")
         else:
             text = str(chunk)
 
         if self.model:
-            # BGE works better with prefixes
             text = f"Represent this requirement for retrieval: {text}"
-
-            embedding = self.model.encode(
-                text,
-                normalize_embeddings=True,
-            )
-
+            embedding = self.model.encode(text, normalize_embeddings=True)
             return embedding.tolist()
 
         return _hash_embedding(text)
 
-
-# Fallback embedding system
-# Used only if transformer model fails
 
 def _hash_embedding(text, size=384):
     vector = [0.0] * size

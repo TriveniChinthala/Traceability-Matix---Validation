@@ -48,6 +48,7 @@ def _forward_trace_rows(forward_traces):
     for trace in forward_traces:
         downstream_types = ("FRS", "DS", "IQ", "OQ", "PQ")
         row = {
+            "Category": trace.get("_category_label", ""),
             "Trace Root": trace["URS"]["req_id"],
             "Minimum Similarity": _minimum_chain_similarity(trace, downstream_types),
             "Status": _trace_status(trace, downstream_types),
@@ -78,6 +79,7 @@ def _gap_analysis_rows(traceability):
             continue
         for item in gap_items:
             row = {
+                "Category": "",
                 "Gap Type": labels.get(gap_name, gap_name),
                 "Document Type": "",
                 "Requirement ID": "",
@@ -89,12 +91,14 @@ def _gap_analysis_rows(traceability):
                 row["Document Type"] = item
                 row["Details"] = f"{item} document is missing."
             elif "source_id" in item:
+                row["Category"] = item.get("category_label", item.get("category", ""))
                 row["Document Type"] = f'{item["source_type"]} -> {item["target_type"]}'
                 row["Requirement ID"] = f'{item["source_id"]} -> {item["target_id"]}'
                 row["Details"] = item["source_text"]
                 row["Similarity"] = item["similarity"]
                 row["Status"] = item["status"]
             else:
+                row["Category"] = item.get("category_label", item.get("category", ""))
                 row["Document Type"] = item.get("document_type", item.get("root_type", ""))
                 row["Requirement ID"] = item.get("requirement_id", item.get("root_id", ""))
                 row["Details"] = item.get("text", item.get("root_text", ""))
@@ -146,6 +150,7 @@ def _backward_trace_rows(backward_traces, start_type="PQ"):
         traced_types = list(reversed(DOCUMENT_TYPES[: start_index + 1]))
         upstream_types = DOCUMENT_TYPES[:start_index]
         row = {
+            "Category": trace.get("_category_label", ""),
             "Trace Root": trace[start_type]["req_id"],
             "Minimum Similarity": _minimum_chain_similarity(trace, upstream_types),
             "Status": _trace_status(trace, upstream_types),
@@ -165,6 +170,7 @@ def _all_requirements_rows(traceability):
         for requirement in traceability["requirements"].get(doc_type, []):
             rows.append(
                 {
+                    "Category": requirement.get("category_label", requirement.get("category", "")),
                     "Document Type": doc_type,
                     "Requirement ID": requirement["req_id"],
                     "Source File": requirement.get("filename", ""),
@@ -180,6 +186,7 @@ def _mapping_rows(mappings):
     return [
         {
             "Mapping Stage": f'{mapping["source_type"]} -> {mapping["target_type"]}',
+            "Category": mapping.get("category_label", mapping.get("category", "")),
             "Source Type": mapping["source_type"],
             "Source ID": mapping["source_id"],
             "Source File": mapping.get("source_filename", ""),
@@ -190,7 +197,13 @@ def _mapping_rows(mappings):
             "Target File": mapping.get("target_filename", ""),
             "Target Section": mapping.get("target_section", ""),
             "Target Requirement Statement": mapping["target_text"],
-            "Similarity": mapping["similarity"],
+            "Match Score": mapping["similarity"],
+            "Semantic Score": mapping.get("semantic_score", ""),
+            "Keyword Overlap": mapping.get("keyword_score", ""),
+            "Phrase Similarity": mapping.get("phrase_score", ""),
+            "Shared Tokens": mapping.get("shared_token_count", ""),
+            "Candidate Margin": mapping.get("score_margin", ""),
+            "Match Method": mapping.get("match_method", ""),
             "Confidence": mapping["confidence"],
             "Status": mapping["status"],
             "Mapping Basis": mapping.get("mapping_basis", ""),
@@ -306,6 +319,11 @@ def generate_matrix(force_rebuild=False):
         pd.DataFrame(_forward_trace_rows(traceability["forward_traces"])).to_excel(
             writer,
             sheet_name="RTM",
+            index=False,
+        )
+        pd.DataFrame(_backward_trace_rows(traceability["backward_traces"])).to_excel(
+            writer,
+            sheet_name="Backward RTM",
             index=False,
         )
         pd.DataFrame(_gap_analysis_rows(traceability)).to_excel(

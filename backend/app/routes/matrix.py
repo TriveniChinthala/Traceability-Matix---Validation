@@ -11,10 +11,12 @@ router = APIRouter()
 def generate():
     readiness = lifecycle_readiness(load_or_extract_uploaded_requirements())
     if not readiness["ready_for_rtm"]:
+        concept_message = readiness.get("concept_consistency", {}).get("message")
         raise HTTPException(
             status_code=409,
             detail={
-                "message": "Lifecycle documents missing. RTM generation is blocked until all required documents are uploaded.",
+                "message": concept_message
+                or "Lifecycle documents missing. RTM generation is blocked until all required documents are uploaded.",
                 **readiness,
             },
         )

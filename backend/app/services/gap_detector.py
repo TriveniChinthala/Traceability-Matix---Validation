@@ -48,6 +48,8 @@ def detect_gaps(
 
 def _gap_row(requirement):
     return {
+        "category": requirement.get("category", ""),
+        "category_label": requirement.get("category_label", ""),
         "document_type": requirement["document_type"],
         "requirement_id": requirement["req_id"],
         "text": requirement["text"],

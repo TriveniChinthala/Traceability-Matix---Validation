@@ -15,7 +15,11 @@ import json
 import os
 from datetime import datetime, timezone
 
-from app.services.classifier import detect_document_type, extract_requirements
+from app.services.classifier import (
+    detect_document_category,
+    detect_document_type,
+    extract_requirements,
+)
 from app.services.extractor import chunk_sections, extract_text, split_into_sections
 from app.services.gap_detector import detect_gaps
 from app.services.semantic_mapper import map_requirement_stage
@@ -23,6 +27,8 @@ from app.session_manager import get_active_session
 
 BASE_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 LIFECYCLE_TYPES = ["URS", "FRS", "DS", "IQ", "OQ", "PQ"]
+REFERENCE_TYPES = ["SOP"]
+TRACKED_DOCUMENT_TYPES = LIFECYCLE_TYPES + REFERENCE_TYPES
 ALLOWED_LIFECYCLE_PAIRS = [
     ("URS", "FRS"),
     ("FRS", "DS"),
@@ -34,9 +40,56 @@ UPLOAD_FOLDER = os.path.join(BASE_DIR, "storage", "uploads")
 EXTRACTED_FOLDER = os.path.join(BASE_DIR, "storage", "extracted")
 REQUIREMENTS_PATH = os.path.join(EXTRACTED_FOLDER, "requirements.json")
 MAPPINGS_PATH = os.path.join(EXTRACTED_FOLDER, "mapping_results.json")
-SIMILARITY_THRESHOLD = 0.72
-LOW_CONFIDENCE_THRESHOLD = 0.82
-CACHE_SCHEMA_VERSION = 6
+SIMILARITY_THRESHOLD = 0.20
+LOW_CONFIDENCE_THRESHOLD = 0.45
+CACHE_SCHEMA_VERSION = 33
+DOMAIN_PROFILES = {
+    "heart_pulse": {
+        "label": "Heart Pulse",
+        "terms": {
+            "heart pulse",
+            "heartpulse",
+            "pulse",
+            "pulse alert",
+            "pulse measurement",
+        },
+    },
+    "fermenter": {
+        "label": "Fermenter",
+        "terms": {
+            "fermenter",
+            "fermentation",
+            "bioreactor",
+            "vessel",
+            "agitation",
+            "agitator",
+            "sparger",
+            "aeration",
+            "broth",
+            "media",
+            "cip",
+            "sip",
+            "sterilization",
+            "harvest",
+        },
+    },
+    "heart_rate_monitor": {
+        "label": "Heart Rate Monitor",
+        "terms": {
+            "heart",
+            "rate",
+            "heartrate",
+            "bpm",
+            "wearable",
+            "wellness",
+            "biometric",
+            "mobile",
+            "alert",
+            "sensor",
+            "synchronization",
+        },
+    },
+}
 
 def get_session_upload_folder(session_id):
     return os.path.join(UPLOAD_FOLDER, session_id)
@@ -69,7 +122,7 @@ def extract_uploaded_requirements(session_id=None):
     Returns:
         dict: Requirements payload with documents organized by type
     """
-    documents = {doc_type: [] for doc_type in LIFECYCLE_TYPES}
+    documents = {doc_type: [] for doc_type in TRACKED_DOCUMENT_TYPES}
     
     # SESSION ISOLATION: Get list of files for this session
     session_info = get_active_session()
@@ -95,23 +148,36 @@ def extract_uploaded_requirements(session_id=None):
 
             raw_text = extract_text(file_path)
             sections = split_into_sections(raw_text)
-            document_type, _detection_basis = detect_document_type(filename, raw_text, sections)
+            document_type, detection_basis = detect_document_type(filename, raw_text, sections)
             if not document_type:
+                continue
+            if document_type not in TRACKED_DOCUMENT_TYPES:
                 continue
 
             chunks = chunk_sections(sections)
+            category, category_label = detect_document_category(filename, raw_text, sections)
             # SESSION ISOLATION: Pass session_id to include in requirement metadata
-            requirements = extract_requirements(
-                chunks,
-                prefix=document_type,
-                document_type=document_type,
-                filename=filename,
-                session_id=session_id  # Track session_id in requirements
-            )
+            requirements = []
+            if document_type in LIFECYCLE_TYPES:
+                requirements = extract_requirements(
+                    chunks,
+                    prefix=document_type,
+                    document_type=document_type,
+                    filename=filename,
+                    session_id=session_id  # Track session_id in requirements
+                )
+                for requirement in requirements:
+                    requirement["category"] = category
+                    requirement["category_label"] = category_label
+
             documents[document_type].append(
                 {
                     "filename": filename,
                     "document_type": document_type,
+                    "detection_basis": detection_basis,
+                    "category": category,
+                    "category_label": category_label,
+                    "is_reference": document_type in REFERENCE_TYPES,
                     "sections": sections,
                     "chunks": chunks,
                     "requirements": requirements,
@@ -142,17 +208,12 @@ def load_or_extract_uploaded_requirements(session_id=None):
     Returns:
         dict: Requirements payload
     """
-    # SESSION ISOLATION: If session_id provided, always re-extract for accuracy
-    # This ensures session-filtered requirements are current
-    if session_id:
-        return extract_uploaded_requirements(session_id=session_id)
-    
     if _requirements_are_fresh():
         cached_payload = _read_json(REQUIREMENTS_PATH)
-        if cached_payload.get("session_id") is None:
+        if cached_payload.get("session_id") == session_id:
             return cached_payload
 
-    return extract_uploaded_requirements()
+    return extract_uploaded_requirements(session_id=session_id)
 
 
 def flatten_requirements(requirements_payload, session_id=None):
@@ -187,20 +248,156 @@ def flatten_requirements(requirements_payload, session_id=None):
 def lifecycle_readiness(requirements_payload=None):
     """Check if all required lifecycle documents are present."""
     payload = requirements_payload or extract_uploaded_requirements()
-    present_documents = {
-        doc_type
-        for doc_type, documents in payload["documents"].items()
-        if documents
-    }
-    missing_documents = [
-        doc_type for doc_type in LIFECYCLE_TYPES if doc_type not in present_documents
+    concept_consistency = analyze_document_concept_consistency(payload)
+    package_status = _validation_package_status(payload)
+    missing_documents = sorted(
+        {
+            doc_type
+            for package in package_status
+            for doc_type in package["missing_documents"]
+        },
+        key=LIFECYCLE_TYPES.index,
+    )
+    duplicate_packages = [
+        package for package in package_status if package.get("has_duplicate_types")
     ]
+    is_ready = bool(package_status) and all(package["is_complete"] for package in package_status)
     return {
-        "ready_for_mapping": not missing_documents,
-        "ready_for_rtm": not missing_documents,
+        "ready_for_mapping": is_ready,
+        "ready_for_rtm": is_ready,
         "missing_documents": missing_documents,
         "required_documents": LIFECYCLE_TYPES,
+        "concept_consistency": concept_consistency,
+        "validation_packages": package_status,
+        "duplicate_lifecycle_types": duplicate_packages,
+        "message": _readiness_message(missing_documents, duplicate_packages),
     }
+
+
+def analyze_document_concept_consistency(requirements_payload):
+    concept_groups = {}
+    unknown_documents = []
+
+    for doc_type, documents in requirements_payload.get("documents", {}).items():
+        for document in documents:
+            concept = document.get("category") or _infer_document_concept(document)
+            entry = {
+                "filename": document.get("filename", ""),
+                "document_type": doc_type,
+                "is_reference": document.get("is_reference", False),
+            }
+            if concept == "unknown":
+                unknown_documents.append(entry)
+                continue
+
+            concept_groups.setdefault(concept, []).append(entry)
+
+    known_concepts = sorted(concept_groups)
+    labels = {
+        concept: _category_label(concept)
+        for concept in known_concepts
+    }
+
+    return {
+        "is_consistent": True,
+        "primary_concept": known_concepts[0] if known_concepts else "unknown",
+        "concepts": [
+            {
+                "concept": concept,
+                "label": labels[concept],
+                "documents": concept_groups[concept],
+            }
+            for concept in known_concepts
+        ],
+        "unknown_documents": unknown_documents,
+        "message": "",
+    }
+
+
+def _validation_package_status(requirements_payload):
+    grouped = {}
+
+    for doc_type in LIFECYCLE_TYPES:
+        for document in requirements_payload.get("documents", {}).get(doc_type, []):
+            category = document.get("category") or _infer_document_concept(document)
+            if category == "unknown":
+                continue
+
+            package = grouped.setdefault(
+                category,
+                {
+                    "category": category,
+                    "label": _category_label(category),
+                    "documents": {},
+                    "duplicate_documents": {},
+                    "missing_documents": [],
+                    "is_complete": False,
+                    "has_duplicate_types": False,
+                },
+            )
+            package["documents"].setdefault(doc_type, []).append(document.get("filename", ""))
+
+    for package in grouped.values():
+        package["missing_documents"] = [
+            doc_type for doc_type in LIFECYCLE_TYPES if doc_type not in package["documents"]
+        ]
+        package["duplicate_documents"] = {
+            doc_type: filenames
+            for doc_type, filenames in package["documents"].items()
+            if len(filenames) > 1
+        }
+        package["has_duplicate_types"] = bool(package["duplicate_documents"])
+        package["is_complete"] = (
+            not package["missing_documents"] and not package["has_duplicate_types"]
+        )
+
+    return sorted(grouped.values(), key=lambda item: item["label"])
+
+
+def _readiness_message(missing_documents, duplicate_packages):
+    if duplicate_packages:
+        package_labels = ", ".join(package["label"] for package in duplicate_packages)
+        return (
+            "One or more categories contain duplicate lifecycle document types: "
+            f"{package_labels}. Each category must contain only one URS, FRS, DS, IQ, OQ, and PQ."
+        )
+
+    if missing_documents:
+        return "Lifecycle documents missing. Mapping is blocked until all required documents are uploaded."
+
+    return ""
+
+
+def _infer_document_concept(document):
+    text_parts = [document.get("filename", "")]
+    text_parts.extend(section.get("heading", "") for section in document.get("sections", [])[:8])
+    text_parts.extend(section.get("text", "") for section in document.get("sections", [])[:4])
+    text_parts.extend(
+        requirement.get("text", "")
+        for requirement in document.get("requirements", [])[:20]
+    )
+    normalized_text = _normalize_concept_text(" ".join(text_parts))
+    scores = {}
+
+    for concept, profile in DOMAIN_PROFILES.items():
+        scores[concept] = sum(
+            1 for term in profile["terms"] if term in normalized_text
+        )
+
+    concept, score = max(scores.items(), key=lambda item: item[1])
+    return concept if score > 0 else "unknown"
+
+
+def _category_label(category):
+    if category in DOMAIN_PROFILES:
+        return DOMAIN_PROFILES[category]["label"]
+    if not category or category == "unknown":
+        return "Unknown category"
+    return str(category).replace("_", " ").title()
+
+
+def _normalize_concept_text(text):
+    return "".join(character.lower() if character.isalnum() else " " for character in text)
 
 
 def build_traceability():
@@ -220,58 +417,113 @@ def build_traceability():
     readiness = lifecycle_readiness(requirements_payload)
     # SESSION ISOLATION: Filter requirements to active session
     requirements_by_type = flatten_requirements(requirements_payload, session_id=session_id)
+    requirements_by_category = group_requirements_by_category(
+        requirements_payload,
+        session_id=session_id,
+    )
     stage_mappings = []
+    forward_traces = []
+    backward_traces = []
+    gaps_by_category = {}
+    aggregate_gaps = _empty_gaps()
 
-    for source_type, target_type in ALLOWED_LIFECYCLE_PAIRS:
-        # SESSION ISOLATION: Pass session_id to map_requirement_stage for RAG filtering
-        stage_mappings.extend(
-            map_requirement_stage(
-                requirements_by_type.get(source_type, []),
-                requirements_by_type.get(target_type, []),
+    for category, category_requirements in requirements_by_category.items():
+        category_mappings = []
+        for source_type, target_type in ALLOWED_LIFECYCLE_PAIRS:
+            mapped_pairs = map_requirement_stage(
+                category_requirements.get(source_type, []),
+                category_requirements.get(target_type, []),
                 source_type,
                 target_type,
                 SIMILARITY_THRESHOLD,
                 LOW_CONFIDENCE_THRESHOLD,
-                session_id=session_id  # Include session_id for RAG context filtering
-            ),
-        )
+                session_id=session_id,
+            )
+            for mapping in mapped_pairs:
+                mapping["category"] = category
+                mapping["category_label"] = _category_label(category)
+            category_mappings.extend(mapped_pairs)
+            stage_mappings.extend(mapped_pairs)
 
-    forward_traces = _build_forward_traces(requirements_by_type, stage_mappings)
-    backward_traces = _build_backward_traces(
-        requirements_by_type,
-        stage_mappings,
-        start_type="PQ",
-    )
-    gaps = detect_gaps(
-        requirements_by_type,
-        stage_mappings,
-        LIFECYCLE_TYPES,
-        SIMILARITY_THRESHOLD,
-        LOW_CONFIDENCE_THRESHOLD,
-    )
-    gaps["forward_trace_gaps"] = _trace_gap_rows(
-        forward_traces,
-        root_type="URS",
-        required_types=LIFECYCLE_TYPES[1:],
-    )
-    gaps["pq_backward_trace_gaps"] = _trace_gap_rows(
-        backward_traces,
-        root_type="PQ",
-        required_types=LIFECYCLE_TYPES[: LIFECYCLE_TYPES.index("PQ")],
-    )
+        category_forward_traces = _build_forward_traces(
+            category_requirements,
+            category_mappings,
+            category=category,
+        )
+        category_backward_traces = _build_backward_traces(
+            category_requirements,
+            category_mappings,
+            start_type="PQ",
+            category=category,
+        )
+        category_gaps = detect_gaps(
+            category_requirements,
+            category_mappings,
+            LIFECYCLE_TYPES,
+            SIMILARITY_THRESHOLD,
+            LOW_CONFIDENCE_THRESHOLD,
+        )
+        category_gaps["forward_trace_gaps"] = _trace_gap_rows(
+            category_forward_traces,
+            root_type="URS",
+            required_types=LIFECYCLE_TYPES[1:],
+            category=category,
+        )
+        category_gaps["pq_backward_trace_gaps"] = _trace_gap_rows(
+            category_backward_traces,
+            root_type="PQ",
+            required_types=LIFECYCLE_TYPES[: LIFECYCLE_TYPES.index("PQ")],
+            category=category,
+        )
+        gaps_by_category[category] = {
+            "category": category,
+            "category_label": _category_label(category),
+            **category_gaps,
+        }
+        _extend_gaps(aggregate_gaps, category_gaps)
+        forward_traces.extend(category_forward_traces)
+        backward_traces.extend(category_backward_traces)
+
+    gaps = aggregate_gaps
     result = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "session_id": session_id,
         "readiness": readiness,
         "requirements": requirements_by_type,
+        "requirements_by_category": requirements_by_category,
         "mappings": stage_mappings,
         "forward_traces": forward_traces,
         "backward_traces": backward_traces,
         "gaps": gaps,
+        "gaps_by_category": gaps_by_category,
     }
     _write_json(MAPPINGS_PATH, result)
     return result
+
+
+def group_requirements_by_category(requirements_payload, session_id=None):
+    grouped = {}
+
+    for doc_type in LIFECYCLE_TYPES:
+        for document in requirements_payload.get("documents", {}).get(doc_type, []):
+            category = document.get("category") or _infer_document_concept(document)
+            if category == "unknown":
+                continue
+
+            category_requirements = grouped.setdefault(
+                category,
+                {lifecycle_type: [] for lifecycle_type in LIFECYCLE_TYPES},
+            )
+
+            for requirement in document.get("requirements", []):
+                if session_id and requirement.get("session_id") != session_id:
+                    continue
+                requirement["category"] = category
+                requirement["category_label"] = document.get("category_label") or _category_label(category)
+                category_requirements[doc_type].append(requirement)
+
+    return grouped
 
 
 def load_or_build_traceability():
@@ -282,13 +534,16 @@ def load_or_build_traceability():
     return build_traceability()
 
 
-def _build_forward_traces(requirements_by_type, stage_mappings):
+def _build_forward_traces(requirements_by_type, stage_mappings, category=None):
     """Build forward traceability traces starting from URS."""
     mapping_lookup = _best_mapping_lookup(stage_mappings, "source")
     traces = []
 
     for requirement in requirements_by_type.get("URS", []):
         trace = {"URS": requirement}
+        if category:
+            trace["_category"] = category
+            trace["_category_label"] = _category_label(category)
         current_type = "URS"
         current_id = requirement["req_id"]
 
@@ -306,7 +561,7 @@ def _build_forward_traces(requirements_by_type, stage_mappings):
     return traces
 
 
-def _build_backward_traces(requirements_by_type, stage_mappings, start_type="PQ"):
+def _build_backward_traces(requirements_by_type, stage_mappings, start_type="PQ", category=None):
     """Build backward traceability traces from specified type."""
     mapping_lookup = _best_mapping_lookup(stage_mappings, "target")
     start_index = LIFECYCLE_TYPES.index(start_type)
@@ -314,6 +569,9 @@ def _build_backward_traces(requirements_by_type, stage_mappings, start_type="PQ"
 
     for requirement in requirements_by_type.get(start_type, []):
         trace = {start_type: requirement}
+        if category:
+            trace["_category"] = category
+            trace["_category_label"] = _category_label(category)
         current_type = start_type
         current_id = requirement["req_id"]
 
@@ -368,7 +626,7 @@ def _best_mapping_lookup(stage_mappings, side):
     return lookup
 
 
-def _trace_gap_rows(traces, root_type, required_types):
+def _trace_gap_rows(traces, root_type, required_types, category=None):
     """Identify gaps in traces."""
     gaps = []
 
@@ -382,6 +640,8 @@ def _trace_gap_rows(traces, root_type, required_types):
         if missing_types:
             gaps.append(
                 {
+                    "category": category or trace.get("_category", ""),
+                    "category_label": _category_label(category or trace.get("_category", "")),
                     "root_type": root_type,
                     "root_id": root_id,
                     "root_text": trace[root_type]["text"],
@@ -392,34 +652,63 @@ def _trace_gap_rows(traces, root_type, required_types):
     return gaps
 
 
+def _empty_gaps():
+    return {
+        "unmapped_requirements": [],
+        "missing_downstream_mappings": [],
+        "orphan_validation_artifacts": [],
+        "low_confidence_mappings": [],
+        "incomplete_lifecycle_coverage": [],
+        "forward_trace_gaps": [],
+        "pq_backward_trace_gaps": [],
+    }
+
+
+def _extend_gaps(aggregate_gaps, category_gaps):
+    for key in aggregate_gaps:
+        aggregate_gaps[key].extend(category_gaps.get(key, []))
+
+
 def _assign_unique_requirement_ids(documents):
     """Assign requirement IDs while preserving IDs extracted from source rows."""
-    global_id_counter = {}
     seen_ids = set()
+    next_numbers = {doc_type: 1 for doc_type in LIFECYCLE_TYPES}
 
     for doc_type in LIFECYCLE_TYPES:
         for document in documents.get(doc_type, []):
             for requirement in document.get("requirements", []):
-                existing_id = str(
-                    requirement.get("source_id")
-                    or requirement.get("req_id")
-                    or requirement.get("id")
-                    or ""
-                ).upper()
+                existing_id = str(requirement.get("req_id") or requirement.get("id") or "").upper()
                 if existing_id and existing_id.startswith(doc_type) and existing_id not in seen_ids:
                     req_id = existing_id
+                    next_numbers[doc_type] = max(
+                        next_numbers[doc_type],
+                        _requirement_number(req_id) + 1,
+                    )
                 else:
-                    doc_key = doc_type
-                    if doc_key not in global_id_counter:
-                        global_id_counter[doc_key] = 0
-
-                    global_id_counter[doc_key] += 1
-                    req_id = f"{doc_type}-{global_id_counter[doc_key]:03d}"
+                    req_id, next_numbers[doc_type] = _next_requirement_id(
+                        doc_type,
+                        seen_ids,
+                        next_numbers[doc_type],
+                    )
 
                 seen_ids.add(req_id)
                 requirement["req_id"] = req_id
                 requirement["id"] = req_id
                 requirement.setdefault("source_id", req_id)
+
+
+def _next_requirement_id(doc_type, seen_ids, start_number):
+    number = start_number
+    while True:
+        req_id = f"{doc_type}-{number:03d}"
+        number += 1
+        if req_id not in seen_ids:
+            return req_id, number
+
+
+def _requirement_number(req_id):
+    digits = "".join(character for character in str(req_id).rsplit("-", 1)[-1] if character.isdigit())
+    return int(digits) if digits else 0
 
 
 def _requirements_are_fresh():
@@ -430,6 +719,9 @@ def _requirements_are_fresh():
     try:
         cached_requirements = _read_json(REQUIREMENTS_PATH)
     except (OSError, json.JSONDecodeError):
+        return False
+
+    if cached_requirements.get("schema_version") != CACHE_SCHEMA_VERSION:
         return False
 
     cached_files = {

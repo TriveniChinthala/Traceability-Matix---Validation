@@ -8,7 +8,7 @@ const lifecycleRank = (documentType) => {
 
 function ExtractionStep({ uploadedFiles }) {
   const documents = uploadedFiles
-    .filter((document) => document.documentType)
+    .filter((document) => lifecycleOrder.includes(document.documentType))
     .sort(
       (firstDocument, secondDocument) =>
         lifecycleRank(firstDocument.documentType) -

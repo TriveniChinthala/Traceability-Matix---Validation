@@ -2,6 +2,58 @@ import { useEffect, useState } from "react";
 import GapAlert from "../components/GapAlert";
 import { getMappingResults } from "../services/api";
 
+function GapDetailTable({ title, rows, emptyText }) {
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white shadow-sm">
+      <div className="border-b border-slate-200 px-5 py-4">
+        <h3 className="text-base font-semibold text-slate-950">{title}</h3>
+      </div>
+      {rows.length ? (
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-slate-200">
+            <thead className="bg-slate-50">
+              <tr>
+                <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Category
+                </th>
+                <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Requirement
+                </th>
+                <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Problem
+                </th>
+                <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Statement
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rows.map((row, index) => (
+                <tr key={`${row.id}-${index}`} className="hover:bg-slate-50">
+                  <td className="whitespace-nowrap px-4 py-3 text-sm font-semibold text-slate-700">
+                    {row.categoryLabel || "-"}
+                  </td>
+                  <td className="whitespace-nowrap px-4 py-3 text-sm font-semibold text-cyan-800">
+                    {row.id}
+                  </td>
+                  <td className="px-4 py-3 text-sm font-medium text-amber-800">
+                    {row.problem}
+                  </td>
+                  <td className="px-4 py-3 text-sm leading-6 text-slate-700">
+                    {row.text}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="px-5 py-6 text-sm text-slate-500">{emptyText}</p>
+      )}
+    </div>
+  );
+}
+
 function GapAnalysisStep() {
   const [mappingResults, setMappingResults] = useState(null);
   const [error, setError] = useState("");
@@ -38,6 +90,38 @@ function GapAnalysisStep() {
   const traceGapCount =
     (gaps?.forward_trace_gaps?.length ?? 0) +
     (gaps?.pq_backward_trace_gaps?.length ?? 0);
+  const unmappedRows = (gaps?.unmapped_requirements || []).map((gap) => ({
+    categoryLabel: gap.category_label || gap.category,
+    id: `${gap.document_type}-${gap.requirement_id}`.replace(`${gap.document_type}-`, ""),
+    problem: "No mapped next lifecycle requirement",
+    text: gap.text,
+  }));
+  const orphanRows = (gaps?.orphan_validation_artifacts || []).map((gap) => ({
+    categoryLabel: gap.category_label || gap.category,
+    id: `${gap.document_type}-${gap.requirement_id}`.replace(`${gap.document_type}-`, ""),
+    problem: "No mapped upstream parent requirement",
+    text: gap.text,
+  }));
+  const traceRows = [
+    ...(gaps?.forward_trace_gaps || []).map((gap) => ({
+      categoryLabel: gap.category_label || gap.category,
+      id: gap.root_id,
+      problem: `Forward chain missing ${gap.missing_types.join(", ")}`,
+      text: gap.root_text,
+    })),
+    ...(gaps?.pq_backward_trace_gaps || []).map((gap) => ({
+      categoryLabel: gap.category_label || gap.category,
+      id: gap.root_id,
+      problem: `Backward chain missing ${gap.missing_types.join(", ")}`,
+      text: gap.root_text,
+    })),
+  ];
+  const lowConfidenceRows = (gaps?.low_confidence_mappings || []).map((gap) => ({
+    categoryLabel: gap.category_label || gap.category,
+    id: `${gap.source_id} -> ${gap.target_id}`,
+    problem: `Weak match score ${Math.round(gap.similarity * 100)}%`,
+    text: gap.mapping_basis || gap.source_text,
+  }));
 
   return (
     <section className="space-y-6">
@@ -60,7 +144,7 @@ function GapAnalysisStep() {
           title={`${unmappedCount} unmapped requirements`}
           description={
             unmappedCount
-              ? "These requirements do not yet connect to the next lifecycle document."
+              ? "At least one upstream requirement has no accepted link to the next lifecycle document."
               : "Every upstream requirement has a next-step lifecycle link."
           }
         />
@@ -69,7 +153,7 @@ function GapAnalysisStep() {
           title={`${missingCoverageCount + orphanCount} coverage gaps`}
           description={
             missingCoverageCount || orphanCount
-              ? "Some downstream items are missing a parent requirement or expected coverage."
+              ? "Some downstream requirements exist without a mapped upstream basis, or an upstream requirement has no downstream coverage."
               : "No orphan downstream items or missing coverage were found."
           }
         />
@@ -78,7 +162,7 @@ function GapAnalysisStep() {
           title={`${traceGapCount} trace chain gaps`}
           description={
             traceGapCount
-              ? "One or more RTM chains break before reaching the full lifecycle."
+              ? "One or more RTM chains stop before completing the full URS-to-PQ or PQ-to-URS path."
               : "Forward and backward trace chains are complete."
           }
         />
@@ -92,6 +176,31 @@ function GapAnalysisStep() {
           }
         />
       </div>
+
+      {gaps && (
+        <div className="grid gap-4">
+          <GapDetailTable
+            title="Unmapped Upstream Requirements"
+            rows={unmappedRows}
+            emptyText="Every upstream requirement has a next lifecycle mapping."
+          />
+          <GapDetailTable
+            title="Orphan Downstream Requirements"
+            rows={orphanRows}
+            emptyText="Every downstream requirement has a mapped upstream parent."
+          />
+          <GapDetailTable
+            title="Broken Trace Chains"
+            rows={traceRows}
+            emptyText="Forward and backward trace chains are complete."
+          />
+          <GapDetailTable
+            title="Low Confidence Semantic Links"
+            rows={lowConfidenceRows}
+            emptyText="No low-confidence semantic links are currently flagged."
+          />
+        </div>
+      )}
     </section>
   );
 }

@@ -44,11 +44,17 @@ class VectorStore:
         """
         for idx, chunk in enumerate(chunks):
             embedding = self.embedding_engine.generate_embedding(chunk)
+            chunk_metadata = {
+                **metadata,
+                "section": chunk.get("section") or chunk.get("heading") or "",
+                "page_number": chunk.get("page_number") or "",
+                "requirement_id": chunk.get("requirement_id") or "",
+            }
 
             self.collection.add(
                 documents=[chunk["text"]],
                 embeddings=[embedding],
-                metadatas=[metadata],
+                metadatas=[chunk_metadata],
                 ids=[f"{metadata.get('session_id', 'global')}_{metadata['filename']}_{idx}"]
             )
 

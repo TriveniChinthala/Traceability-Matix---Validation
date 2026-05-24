@@ -51,6 +51,7 @@ def split_into_sections(text):
     sections = []
     current_heading = "General"
     current_lines = []
+    current_page = None
 
     for raw_line in text.splitlines():
         # Remove useless document noise
@@ -60,12 +61,27 @@ def split_into_sections(text):
         if not line:
             continue
 
+        page_match = re.match(r"^\[PAGE\s+(\d+)\]$", line, re.IGNORECASE)
+        if page_match:
+            if current_lines:
+                sections.append(
+                    {
+                        "heading": current_heading,
+                        "text": "\n".join(current_lines),
+                        "page_number": current_page,
+                    },
+                )
+                current_lines = []
+            current_page = int(page_match.group(1))
+            continue
+
         if _looks_like_heading(line):
             if current_lines:
                 sections.append(
                     {
                         "heading": current_heading,
                         "text": "\n".join(current_lines),
+                        "page_number": current_page,
                     },
                 )
                 current_lines = []
@@ -78,6 +94,7 @@ def split_into_sections(text):
             {
                 "heading": current_heading,
             "text": "\n".join(current_lines),
+                "page_number": current_page,
             },
         )
 
@@ -96,11 +113,6 @@ def chunk_sections(sections):
 
     chunks = []
 
-    requirement_pattern = re.compile(
-        r"^(URS|FRS|DS|IQ|OQ|PQ)(?:-[A-Z0-9]+)*-\d+",
-        re.IGNORECASE,
-    )
-
     for section in sections:
 
         current_chunk = []
@@ -112,15 +124,13 @@ def chunk_sections(sections):
             if not line:
                 continue
 
-            # Start new requirement chunk
-            if requirement_pattern.match(line):
+            # Start a new chunk for IDs, table rows, numbered items, or
+            # standalone requirement-style statements.
+            if _starts_requirement_chunk(line):
 
                 if current_chunk:
                     chunks.append(
-                        {
-                            "heading": section["heading"],
-                            "text": "\n".join(current_chunk),
-                        }
+                        _build_chunk(section, current_chunk),
                     )
 
                 current_chunk = [line]
@@ -131,29 +141,34 @@ def chunk_sections(sections):
         # Final chunk
         if current_chunk:
             chunks.append(
-                {
-                    "heading": section["heading"],
-                    "text": "\n".join(current_chunk),
-                }
+                _build_chunk(section, current_chunk),
             )
 
     return chunks
 
 
 def _extract_pdf_text(file_path):
-    text_parts = []
+    pages = []
     pdf = fitz.open(file_path)
 
-    for page in pdf:
-        page_text = page.get_text().strip()
+    for page_index, page in enumerate(pdf, start=1):
+        page_parts = [f"[PAGE {page_index}]"]
+        page_text = _extract_pdf_page_text(page).strip()
         if page_text:
-            text_parts.append(page_text)
+            page_parts.append(page_text)
         else:
             ocr_text = _ocr_page(page)
             if ocr_text:
-                text_parts.append(ocr_text)
+                page_parts.append(ocr_text)
 
-    return "\n".join(text_parts)
+        table_text = _extract_pdf_tables(page)
+        if table_text:
+            page_parts.append(table_text)
+
+        if len(page_parts) > 1:
+            pages.append("\n".join(page_parts))
+
+    return _cleanup_extracted_text("\n\n".join(pages))
 
 
 def _extract_docx_text(file_path):
@@ -164,15 +179,18 @@ def _extract_docx_text(file_path):
         if isinstance(block, Paragraph):
             text = block.text.strip()
             if text:
+                if _paragraph_is_heading(block):
+                    text = text.upper()
                 text_parts.append(text)
             continue
 
         for row in block.rows:
             cells = [_normalize_cell_text(cell.text) for cell in row.cells]
+            cells = _dedupe_adjacent_cells(cells)
             if any(cells):
                 text_parts.append(" | ".join(cells))
 
-    return "\n".join(text_parts)
+    return _cleanup_extracted_text("\n".join(text_parts))
 
 
 def _iter_docx_blocks(doc):
@@ -185,6 +203,15 @@ def _iter_docx_blocks(doc):
 
 def _normalize_cell_text(text):
     return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _dedupe_adjacent_cells(cells):
+    deduped = []
+    for cell in cells:
+        if deduped and cell and cell == deduped[-1]:
+            continue
+        deduped.append(cell)
+    return deduped
 
 
 def _extract_doc_text(file_path):
@@ -210,7 +237,7 @@ def _extract_doc_text(file_path):
 def _extract_plain_text(file_path):
     try:
         with open(file_path, "r", encoding="utf-8", errors="replace") as handle:
-            return handle.read()
+            return _cleanup_extracted_text(handle.read())
     except Exception:
         return ""
 
@@ -234,7 +261,7 @@ def _extract_excel_text(file_path):
             if any(cells):
                 rows.append(" | ".join(cells))
 
-    return "\n".join(rows)
+    return _cleanup_extracted_text("\n".join(rows))
 
 
 def _extract_pptx_text(file_path):
@@ -259,7 +286,7 @@ def _extract_pptx_text(file_path):
                         if cell.text:
                             text_parts.append(cell.text)
 
-    return "\n".join(text_parts)
+    return _cleanup_extracted_text("\n".join(text_parts))
 
 
 def _extract_ppt_text(file_path):
@@ -315,7 +342,7 @@ def _extract_image_text(file_path):
 
     try:
         image = Image.open(file_path)
-        return pytesseract.image_to_string(image).strip()
+        return _cleanup_extracted_text(pytesseract.image_to_string(image).strip())
     except Exception:
         return ""
 
@@ -330,7 +357,7 @@ def _ocr_page(page):
     try:
         pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2))
         image = Image.open(io.BytesIO(pixmap.tobytes("png")))
-        return pytesseract.image_to_string(image).strip()
+        return _cleanup_extracted_text(pytesseract.image_to_string(image).strip())
     except (FileNotFoundError, OSError, pytesseract.pytesseract.TesseractNotFoundError):
         return ""
     except Exception:
@@ -346,6 +373,149 @@ def _looks_like_heading(line):
         or re.match(r"^\d+(\.\d+)*\.?\s+[A-Z]", line)
         or re.match(r"^[A-Z][A-Za-z0-9 &/()-]{2,}$", line)
     )
+
+
+def _paragraph_is_heading(paragraph):
+    style_name = getattr(getattr(paragraph, "style", None), "name", "") or ""
+    if style_name.lower().startswith("heading"):
+        return True
+    return _looks_like_heading(paragraph.text.strip())
+
+
+def _extract_pdf_page_text(page):
+    blocks = page.get_text("blocks") or []
+    lines = []
+    for block in sorted(blocks, key=lambda item: (round(item[1]), round(item[0]))):
+        text = _cleanup_line(block[4])
+        if text:
+            lines.append(text)
+    return "\n".join(lines)
+
+
+def _extract_pdf_tables(page):
+    try:
+        tables = page.find_tables()
+    except Exception:
+        return ""
+
+    rows = []
+    for table in getattr(tables, "tables", []) or []:
+        try:
+            extracted = table.extract()
+        except Exception:
+            continue
+        for row in extracted or []:
+            cells = [_normalize_cell_text(cell) for cell in row]
+            if any(cells):
+                rows.append(" | ".join(cells))
+    return "\n".join(rows)
+
+
+def _cleanup_extracted_text(text):
+    lines = [_cleanup_line(line) for line in (text or "").splitlines()]
+    lines = _remove_repeated_headers_footers(lines)
+    merged = []
+
+    for line in lines:
+        if not line:
+            if merged and merged[-1]:
+                merged.append("")
+            continue
+
+        if (
+            merged
+            and merged[-1]
+            and not _should_keep_line_break(merged[-1], line)
+        ):
+            merged[-1] = f"{merged[-1]} {line}"
+        else:
+            merged.append(line)
+
+    return "\n".join(line for line in merged if line).strip()
+
+
+def _cleanup_line(line):
+    line = re.sub(r"[ \t]+", " ", line or "")
+    line = re.sub(r"([A-Za-z])-\s+([a-z])", r"\1\2", line)
+    line = re.sub(r"\b([A-Z])\s+(?=[A-Z]\b)", r"\1", line)
+    line = line.replace("•", "-")
+    return line.strip()
+
+
+def _remove_repeated_headers_footers(lines):
+    counts = {}
+    normalized = []
+    for line in lines:
+        key = re.sub(r"\d+", "#", line.lower()).strip()
+        normalized.append(key)
+        if key and len(key) <= 90:
+            counts[key] = counts.get(key, 0) + 1
+
+    return [
+        line
+        for line, key in zip(lines, normalized)
+        if not (counts.get(key, 0) >= 3 and not _looks_traceable_line(line))
+    ]
+
+
+def _should_keep_line_break(previous, current):
+    if previous.startswith("[PAGE ") or current.startswith("[PAGE "):
+        return True
+    if "|" in previous or "|" in current:
+        return True
+    if _looks_like_heading(current) or _looks_like_heading(previous):
+        return True
+    if _starts_requirement_chunk(current):
+        return True
+    if re.search(r"[:.;!?)]$", previous):
+        return True
+    return False
+
+
+def _starts_requirement_chunk(line):
+    return bool(
+        re.match(r"^(URS|FRS|DS|IQ|OQ|PQ)(?:-[A-Z0-9]+)*-\d+", line, re.IGNORECASE)
+        or re.match(r"^\d+(?:\.\d+)*[.)]\s+\S+", line)
+        or re.match(r"^[A-Z]?[.)]\s+\S+", line)
+        or ("|" in line and _looks_traceable_line(line))
+        or _looks_requirement_statement(line)
+    )
+
+
+def _looks_requirement_statement(line):
+    lower_line = line.lower()
+    return bool(
+        re.search(r"\b(shall|must|should|required|requires|ensure|verify|validate|confirm)\b", lower_line)
+        or re.search(r"\b(is|are) (available|configured|recorded|displayed|generated|maintained|stored)\b", lower_line)
+        or re.search(r"\b(ability to|capable of|supports?|provides?|allows?|records?|captures?)\b", lower_line)
+    )
+
+
+def _looks_traceable_line(line):
+    return bool(
+        re.search(r"\b(URS|FRS|DS|IQ|OQ|PQ)(?:-[A-Z0-9]+)*-\d+", line, re.IGNORECASE)
+        or _looks_requirement_statement(line)
+    )
+
+
+def _build_chunk(section, lines):
+    text = "\n".join(lines)
+    return {
+        "heading": section["heading"],
+        "section": section["heading"],
+        "page_number": section.get("page_number"),
+        "requirement_id": _first_requirement_id(text),
+        "text": text,
+    }
+
+
+def _first_requirement_id(text):
+    match = re.search(
+        r"\b(URS|FRS|DS|IQ|OQ|PQ)(?:-[A-Z0-9]+)*-\d{1,4}[A-Z]?\b",
+        text or "",
+        re.IGNORECASE,
+    )
+    return match.group(0).upper() if match else None
 def _is_noise_line(line):
     """
     Ignore non-traceable document content.
